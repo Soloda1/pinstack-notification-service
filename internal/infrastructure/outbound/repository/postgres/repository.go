@@ -26,6 +26,7 @@ func NewNotificationRepository(db PgDB, log ports.Logger, metrics ports.MetricsP
 	return &NotificationRepository{db: db, log: log, metrics: metrics}
 }
 
+// Create returns zero when a notification for the Kafka event already exists.
 func (r *NotificationRepository) Create(ctx context.Context, notif *model.Notification) (id int64, err error) {
 	start := time.Now()
 	defer func() {
@@ -44,23 +45,15 @@ func (r *NotificationRepository) Create(ctx context.Context, notif *model.Notifi
 		"is_read":    notif.IsRead,
 		"created_at": createdAt,
 		"payload":    notif.Payload,
+		"event_id":   notif.EventID,
 	}
 
 	query := `
-		INSERT INTO notifications (
-			user_id, 
-			type, 
-			is_read, 
-			created_at, 
-			payload
-		) VALUES (
-			@user_id, 
-			@type, 
-			@is_read, 
-			@created_at, 
-			@payload
-		) RETURNING id, user_id, type, is_read, created_at, payload
-	`
+        INSERT INTO notifications (user_id, type, is_read, created_at, payload, event_id)
+        VALUES (@user_id, @type, @is_read, @created_at, @payload, @event_id)
+        ON CONFLICT (event_id) DO NOTHING
+        RETURNING id, user_id, type, is_read, created_at, payload
+    `
 
 	r.log.Debug("Creating notification",
 		slog.Int64("user_id", notif.UserID),
@@ -79,6 +72,9 @@ func (r *NotificationRepository) Create(ctx context.Context, notif *model.Notifi
 	)
 	createdNotification.Type = events.EventType(typeStr)
 
+	if notif.EventID != nil && errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) {

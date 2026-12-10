@@ -20,9 +20,6 @@ type KafkaConfig struct {
 	LingerMs              int    `yaml:"linger_ms"`
 	RelationTopic         string `yaml:"relation_topic"`
 	ConsumerGroupID       string `yaml:"consumer_group_id"`
-	AutoOffsetReset       string `yaml:"auto_offset_reset"`
-	EnableAutoCommit      bool   `yaml:"enable_auto_commit"`
-	AutoCommitIntervalMs  int    `yaml:"auto_commit_interval_ms"`
 	SessionTimeoutMs      int    `yaml:"session_timeout_ms"`
 	MaxPollIntervalMs     int    `yaml:"max_poll_interval_ms"`
 }
@@ -92,9 +89,6 @@ func MustLoad() *Config {
 
 	// Kafka consumer defaults
 	viper.SetDefault("kafka.consumer_group_id", "notification-service")
-	viper.SetDefault("kafka.auto_offset_reset", "earliest")
-	viper.SetDefault("kafka.enable_auto_commit", true)
-	viper.SetDefault("kafka.auto_commit_interval_ms", 5000)
 	viper.SetDefault("kafka.session_timeout_ms", 10000)
 	viper.SetDefault("kafka.max_poll_interval_ms", 300000)
 
@@ -142,12 +136,9 @@ func MustLoad() *Config {
 			LingerMs:              viper.GetInt("kafka.linger_ms"),
 			RelationTopic:         viper.GetString("kafka.relation_topic"),
 
-			ConsumerGroupID:      viper.GetString("kafka.consumer_group_id"),
-			AutoOffsetReset:      viper.GetString("kafka.auto_offset_reset"),
-			EnableAutoCommit:     viper.GetBool("kafka.enable_auto_commit"),
-			AutoCommitIntervalMs: viper.GetInt("kafka.auto_commit_interval_ms"),
-			SessionTimeoutMs:     viper.GetInt("kafka.session_timeout_ms"),
-			MaxPollIntervalMs:    viper.GetInt("kafka.max_poll_interval_ms"),
+			ConsumerGroupID:   viper.GetString("kafka.consumer_group_id"),
+			SessionTimeoutMs:  viper.GetInt("kafka.session_timeout_ms"),
+			MaxPollIntervalMs: viper.GetInt("kafka.max_poll_interval_ms"),
 		},
 		Database: Database{
 			Username:       viper.GetString("database.username"),

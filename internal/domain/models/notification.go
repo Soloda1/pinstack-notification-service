@@ -8,6 +8,7 @@ import (
 )
 
 type Notification struct {
+	EventID   *int64           `json:"-" db:"event_id"`
 	ID        int64            `json:"id" db:"id"`
 	UserID    int64            `json:"user_id" db:"user_id"`
 	Type      events.EventType `json:"type" db:"type"`

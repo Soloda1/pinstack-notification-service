@@ -72,11 +72,7 @@ func main() {
 
 	notificationService := notification_service.NewNotificationService(log, notificationRepo, userClient, metricsProvider)
 
-	kafkaConsumer, err := consumer.NewNotificationConsumer(cfg.Kafka, log, notificationService, metricsProvider)
-	if err != nil {
-		log.Error("Failed to initialize Kafka consumer", slog.String("error", err.Error()))
-		os.Exit(1)
-	}
+	kafkaConsumer := consumer.NewNotificationConsumer(cfg.Kafka, log, notificationService, metricsProvider)
 
 	notificationGRPCApi := notification_grpc.NewNotificationGRPCService(notificationService, log)
 	grpcServer := notification_grpc.NewServer(notificationGRPCApi, cfg.GrpcServer.Address, cfg.GrpcServer.Port, log, metricsProvider)
@@ -88,9 +84,14 @@ func main() {
 
 	done := make(chan bool, 1)
 	metricsDone := make(chan bool, 1)
-	kafkaShutdownDone := make(chan bool, 1)
+	kafkaShutdownDone := make(chan struct{})
+	kafkaCtx, cancelKafka := context.WithCancel(ctx)
+	defer cancelKafka()
 
-	go kafkaConsumer.Start(ctx)
+	go func() {
+		defer close(kafkaShutdownDone)
+		kafkaConsumer.Start(kafkaCtx)
+	}()
 
 	go func() {
 		if err := grpcServer.Run(); err != nil {
@@ -114,10 +115,7 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 
-	go func() {
-		kafkaConsumer.Close()
-		kafkaShutdownDone <- true
-	}()
+	cancelKafka()
 
 	if err := grpcServer.Shutdown(); err != nil {
 		log.Error("gRPC server shutdown error", slog.String("error", err.Error()))

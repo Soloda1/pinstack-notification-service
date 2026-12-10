@@ -4,117 +4,107 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strconv"
+	"time"
+
 	model "pinstack-notification-service/internal/domain/models"
 	notification_service "pinstack-notification-service/internal/domain/ports/input"
 	ports "pinstack-notification-service/internal/domain/ports/output"
 	"pinstack-notification-service/internal/infrastructure/config"
-	"time"
-
-	"github.com/soloda1/pinstack-proto-definitions/custom_errors"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/soloda1/pinstack-proto-definitions/custom_errors"
 	"github.com/soloda1/pinstack-proto-definitions/events"
 )
 
 type NotificationConsumer struct {
 	config              config.KafkaConfig
 	log                 ports.Logger
-	consumer            *kafka.Consumer
 	notificationService notification_service.NotificationService
 	metrics             ports.MetricsProvider
 }
 
-func NewNotificationConsumer(cfg config.KafkaConfig, log ports.Logger, notificationSvc notification_service.NotificationService, metrics ports.MetricsProvider) (*NotificationConsumer, error) {
-	c, err := kafka.NewConsumer(&kafka.ConfigMap{
-		"bootstrap.servers":       cfg.Brokers,
-		"group.id":                cfg.ConsumerGroupID,
-		"auto.offset.reset":       cfg.AutoOffsetReset,
-		"enable.auto.commit":      cfg.EnableAutoCommit,
-		"auto.commit.interval.ms": cfg.AutoCommitIntervalMs,
-		"session.timeout.ms":      cfg.SessionTimeoutMs,
-		"max.poll.interval.ms":    cfg.MaxPollIntervalMs,
-	})
-
-	if err != nil {
-		log.Error("Failed to create Kafka consumer", slog.String("error", err.Error()))
-		return nil, err
-	}
-
+func NewNotificationConsumer(cfg config.KafkaConfig, log ports.Logger, notificationSvc notification_service.NotificationService, metrics ports.MetricsProvider) *NotificationConsumer {
 	return &NotificationConsumer{
 		config:              cfg,
 		log:                 log,
-		consumer:            c,
 		notificationService: notificationSvc,
 		metrics:             metrics,
-	}, nil
+	}
 }
 
+// Start runs until cancelled. An interrupted session resumes at the committed offset.
 func (c *NotificationConsumer) Start(ctx context.Context) {
-	c.log.Info("Starting Kafka consumer", slog.String("topic", c.config.RelationTopic))
-
-	err := c.consumer.SubscribeTopics([]string{c.config.RelationTopic}, nil)
-	if err != nil {
-		c.log.Error("Failed to subscribe to topic",
-			slog.String("topic", c.config.RelationTopic),
-			slog.String("error", err.Error()))
-		return
+	for ctx.Err() == nil {
+		err := c.consume(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		c.log.Warn("Restarting Kafka consumer session", slog.Any("error", err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
+}
 
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				c.log.Error("Recovered from panic in Kafka consumer", slog.Any("panic", r))
-			}
-		}()
-
-		for {
-			select {
-			case <-ctx.Done():
-				c.log.Info("Stopping Kafka consumer", slog.String("reason", "context done"))
-				c.Close()
-				return
-			default:
-				msg, err := c.consumer.ReadMessage(100 * time.Millisecond)
-				if err != nil {
-					if !errors.Is(err, kafka.NewError(kafka.ErrTimedOut, "", false)) {
-						c.log.Error("Error reading message from Kafka", slog.String("error", err.Error()))
-					}
-					continue
-				}
-
-				if msg == nil {
-					continue
-				}
-
-				if err := c.processMessage(ctx, msg); err != nil {
-					c.log.Error("Failed to process message",
-						slog.String("topic", *msg.TopicPartition.Topic),
-						slog.Int("partition", int(msg.TopicPartition.Partition)),
-						slog.Int64("offset", int64(msg.TopicPartition.Offset)),
-						slog.String("key", string(msg.Key)),
-						slog.String("error", err.Error()))
-				} else {
-					c.log.Info("Message processed successfully",
-						slog.String("topic", *msg.TopicPartition.Topic),
-						slog.Int("partition", int(msg.TopicPartition.Partition)),
-						slog.Int64("offset", int64(msg.TopicPartition.Offset)),
-						slog.String("key", string(msg.Key)))
-
-					if !c.config.EnableAutoCommit {
-						if _, err := c.consumer.Commit(); err != nil {
-							c.log.Error("Failed to commit offset",
-								slog.String("topic", *msg.TopicPartition.Topic),
-								slog.Int("partition", int(msg.TopicPartition.Partition)),
-								slog.Int64("offset", int64(msg.TopicPartition.Offset)),
-								slog.String("error", err.Error()))
-						}
-					}
-				}
-			}
+func (c *NotificationConsumer) consume(ctx context.Context) error {
+	consumer, err := kafka.NewConsumer(&kafka.ConfigMap{
+		"bootstrap.servers":        c.config.Brokers,
+		"group.id":                 c.config.ConsumerGroupID,
+		"auto.offset.reset":        "earliest",
+		"enable.auto.commit":       false,
+		"enable.auto.offset.store": false,
+		"session.timeout.ms":       c.config.SessionTimeoutMs,
+		"max.poll.interval.ms":     c.config.MaxPollIntervalMs,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := consumer.Close(); err != nil {
+			c.log.Warn("Failed to close Kafka consumer", slog.String("error", err.Error()))
 		}
 	}()
+
+	if err := consumer.SubscribeTopics([]string{c.config.RelationTopic}, nil); err != nil {
+		return err
+	}
+
+	for ctx.Err() == nil {
+		msg, err := consumer.ReadMessage(250 * time.Millisecond)
+		if err != nil {
+			var kafkaErr kafka.Error
+			if errors.As(err, &kafkaErr) && kafkaErr.Code() == kafka.ErrTimedOut {
+				continue
+			}
+			return err
+		}
+
+		messageCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = c.processMessage(messageCtx, msg)
+		cancel()
+		if err != nil {
+			// Invalid messages and deleted recipients cannot be recovered by retrying.
+			if !errors.Is(err, errInvalidEvent) && !errors.Is(err, custom_errors.ErrUserNotFound) {
+				return fmt.Errorf("process %s: %w", msg.TopicPartition, err)
+			}
+			c.log.Warn("Skipping Kafka event", slog.String("position", msg.TopicPartition.String()), slog.String("error", err.Error()))
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := consumer.CommitMessage(msg); err != nil {
+			return fmt.Errorf("commit %s: %w", msg.TopicPartition, err)
+		}
+	}
+	return ctx.Err()
 }
+
+var errInvalidEvent = errors.New("invalid notification event")
 
 func (c *NotificationConsumer) processMessage(ctx context.Context, msg *kafka.Message) (err error) {
 	start := time.Now()
@@ -127,83 +117,38 @@ func (c *NotificationConsumer) processMessage(ctx context.Context, msg *kafka.Me
 		c.metrics.RecordKafkaMessageDuration(topic, "consume", time.Since(start))
 	}()
 
-	if msg == nil || msg.Value == nil {
-		return custom_errors.ErrInvalidInput
-	}
-
-	var eventType string
+	var eventType, rawEventID string
 	for _, header := range msg.Headers {
-		if header.Key == "event_type" {
+		switch header.Key {
+		case "event_type":
 			eventType = string(header.Value)
-			break
+		case "event_id":
+			rawEventID = string(header.Value)
 		}
 	}
-
-	c.log.Info("Received event from Kafka",
-		slog.String("event_type", eventType),
-		slog.String("payload", string(msg.Value)))
-
-	switch eventType {
-	case string(events.EventTypeFollowCreated):
-		return c.handleFollowCreated(ctx, msg.Value)
-	default:
-		c.log.Warn("Unknown event type", slog.String("event_type", eventType))
-		return custom_errors.ErrInvalidInput
+	if eventType != string(events.EventTypeFollowCreated) {
+		return fmt.Errorf("%w: unsupported type %q", errInvalidEvent, eventType)
 	}
-}
-
-func (c *NotificationConsumer) handleFollowCreated(ctx context.Context, payload json.RawMessage) (err error) {
-	defer func() {
-		c.metrics.IncrementNotificationOperations("process_follow_event", err == nil)
-	}()
+	eventID, err := strconv.ParseInt(rawEventID, 10, 64)
+	if err != nil || eventID <= 0 {
+		return fmt.Errorf("%w: missing or invalid event_id", errInvalidEvent)
+	}
 
 	var followEvent events.FollowCreatedPayload
-	if err := json.Unmarshal(payload, &followEvent); err != nil {
-		c.log.Error("Failed to unmarshal follow created event",
-			slog.String("payload", string(payload)),
-			slog.String("error", err.Error()))
-		return custom_errors.ErrInvalidInput
+	if err := json.Unmarshal(msg.Value, &followEvent); err != nil {
+		return fmt.Errorf("%w: decode follow_created: %v", errInvalidEvent, err)
 	}
-
 	if followEvent.FolloweeID <= 0 || followEvent.FollowerID <= 0 {
-		c.log.Error("Invalid follow event data",
-			slog.Int64("follower_id", followEvent.FollowerID),
-			slog.Int64("followee_id", followEvent.FolloweeID))
-		return custom_errors.ErrInvalidInput
+		return fmt.Errorf("%w: invalid subscription participants", errInvalidEvent)
 	}
 
-	notification := &model.Notification{
+	_, err = c.notificationService.SaveNotification(ctx, &model.Notification{
+		EventID:   &eventID,
 		UserID:    followEvent.FolloweeID,
 		Type:      events.EventTypeFollowCreated,
-		IsRead:    false,
 		CreatedAt: time.Now(),
-		Payload:   payload,
-	}
-
-	c.log.Info("Created follow notification",
-		slog.Int64("user_id", notification.UserID),
-		slog.String("type", string(notification.Type)),
-		slog.String("payload", string(notification.Payload)))
-
-	notificationID, err := c.notificationService.SaveNotification(ctx, notification)
-	if err != nil {
-		c.log.Error("Failed to save notification", slog.String("error", err.Error()))
-		return err
-	}
-
-	c.log.Info("Notification saved successfully",
-		slog.Int64("notification_id", notificationID),
-		slog.Int64("user_id", notification.UserID))
-
-	return nil
-}
-
-func (c *NotificationConsumer) Close() {
-	if c.consumer != nil {
-		if err := c.consumer.Close(); err != nil {
-			c.log.Error("Failed to close Kafka consumer", slog.String("error", err.Error()))
-		} else {
-			c.log.Info("Kafka consumer closed successfully")
-		}
-	}
+		Payload:   msg.Value,
+	})
+	c.metrics.IncrementNotificationOperations("process_follow_event", err == nil)
+	return err
 }

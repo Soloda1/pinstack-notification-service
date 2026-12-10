@@ -81,6 +81,11 @@ func (s *Service) SaveNotification(ctx context.Context, notification *model.Noti
 		return 0, err
 	}
 
+	if notification.EventID != nil && notificationID == 0 {
+		s.log.Debug("Notification event already processed", slog.Int64("event_id", *notification.EventID))
+		return 0, nil
+	}
+
 	s.log.Info("Notification sent successfully",
 		slog.Int64("notification_id", notificationID),
 		slog.Int64("user_id", notification.UserID),
