@@ -1,4 +1,4 @@
-FROM golang:1.24.2-bullseye AS builder
+FROM golang:1.24.2-bookworm AS builder
 
 WORKDIR /app
 
@@ -7,11 +7,9 @@ RUN go mod download
 
 COPY . .
 
-RUN apt-get update && apt-get install -y gcc libc6-dev
-
 RUN CGO_ENABLED=1 GOOS=linux go build -o /app/notification-service ./cmd/server
 
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 
 WORKDIR /app
 
